@@ -1,0 +1,27 @@
+{
+  "schemaVersion": 1,
+  "id": "wynnventory",
+  "version": "${version}",
+  "name": "Wynnventory Sorter",
+  "description": "AI-powered inventory sorting for Wynncraft. Describe how you want items organized in natural language.",
+  "authors": ["Wynnventory"],
+  "license": "MIT",
+  "environment": "*",
+  "entrypoints": {
+    "main": ["com.wynnventory.WynnventoryMod"],
+    "client": ["com.wynnventory.client.WynnventoryClientMod"]
+  },
+  "mixins": [
+    "wynnventory.mixins.json",
+    {
+      "config": "wynnventory.client.mixins.json",
+      "environment": "client"
+    }
+  ],
+  "depends": {
+    "fabricloader": ">=0.18.2",
+    "minecraft": "~1.21.11",
+    "java": ">=21",
+    "fabric-api": "*"
+  }
+}
