@@ -25,6 +25,19 @@ public class WynnventoryClientMod implements ClientModInitializer {
                     }
                     return true;
                 });
+            } else {
+                // Handle Enter for SortChatOverlay when on bank screen
+                ScreenKeyboardEvents.allowKeyPress(screen).register((s, context) -> {
+                    var overlay = SortChatOverlay.getCurrentOverlay();
+                    if (overlay != null && overlay.isVisible()) {
+                        int key = context.key();
+                        if (key == GLFW.GLFW_KEY_ENTER || key == GLFW.GLFW_KEY_KP_ENTER) {
+                            overlay.triggerSend();
+                            return false;
+                        }
+                    }
+                    return true;
+                });
             }
         });
     }

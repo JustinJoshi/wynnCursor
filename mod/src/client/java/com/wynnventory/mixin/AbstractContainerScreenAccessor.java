@@ -11,4 +11,10 @@ public interface AbstractContainerScreenAccessor {
 
     @Accessor("topPos")
     int wynnventory$getTopPos();
+
+    @Accessor("imageWidth")
+    int wynnventory$getImageWidth();
+
+    @Accessor("imageHeight")
+    int wynnventory$getImageHeight();
 }

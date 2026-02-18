@@ -1,10 +1,18 @@
 # Copy to config.yaml and fill in your values
 
-# Set to true to test without using Claude API credits (returns mock responses)
+# Set to true to test without using any API (returns mock responses)
 mock_mode: false
 
-# Anthropic API key (get from https://console.anthropic.com/)
+# LLM backend: "ollama" (local) or "anthropic" (cloud)
+llm_backend: "ollama"
+
+# --- Ollama (when llm_backend: ollama) ---
+ollama_base_url: "http://localhost:11434"
+ollama_model: "llama3.2"
+
+# --- Anthropic (when llm_backend: anthropic) ---
 anthropic_api_key: "your-api-key-here"
+model: "claude-sonnet-4-20250514"
 
 # Path to Wynntils cache directory (item databases)
 # Default for MultiMC on Linux:
@@ -12,3 +20,11 @@ wynntils_cache_path: "~/.local/share/multimc/instances/1.21.11/.minecraft/wynnti
 
 # Proxy server port (mod connects here)
 port: 25580
+
+# Path where sort result JSON is written (mod reads swaps from this file)
+sort_result_path: "/tmp/wynnventory_sort_result.json"
+
+# Optional: log to file (path relative to proxy dir or absolute)
+# log_file: "wynnventory.log"
+# Optional: log level (DEBUG, INFO, WARNING, ERROR)
+# log_level: "INFO"

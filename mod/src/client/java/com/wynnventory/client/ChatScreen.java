@@ -105,10 +105,14 @@ public class ChatScreen extends Screen {
             try {
                 resp = ProxyClient.sendMessage(message, slots, "account_bank");
             } catch (Throwable t) {
-                resp = new ProxyClient.ChatResponse("Error: " + t.getMessage(), List.of());
+                resp = new ProxyClient.ChatResponse("Error: " + t.getMessage(), null, null, System.currentTimeMillis());
             }
 
             ProxyClient.ChatResponse finalResp = resp;
+            List<Map<String, Object>> swaps = finalResp.filePath() != null
+                ? ProxyClient.readSortResultFile(finalResp.filePath(), finalResp.requestId(), finalResp.requestSentAtEpochMs())
+                : List.of();
+
             Minecraft.getInstance().execute(() -> {
                 sendToGameChat(finalResp.response().isEmpty() ? "(no response)" : finalResp.response());
                 if (minecraft != null && minecraft.screen == self) {
@@ -117,8 +121,8 @@ public class ChatScreen extends Screen {
 
                     chatHistory.add("Assistant: " + finalResp.response());
 
-                    if (!finalResp.swaps().isEmpty() && parent != null) {
-                        PendingSwaps.set(parent, finalResp.swaps());
+                    if (!swaps.isEmpty() && parent != null) {
+                        PendingSwaps.set(parent, swaps);
                         minecraft.setScreen(parent);
                     }
 

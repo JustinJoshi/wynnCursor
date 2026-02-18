@@ -1,40 +1,60 @@
 """
-Claude API client with tool use for inventory sorting.
+Claude API client for inventory sorting.
+Single request, no tools. Claude returns target arrangement as JSON.
 """
 
+import json
 import logging
-from typing import Any
+import re
 
 from anthropic import Anthropic
 
-from .tools import GET_INVENTORY_TOOL, SWAP_ITEMS_TOOL
+from .sort_utils import (
+    normalize_target_order,
+    permutation_to_swaps,
+    repair_target_order,
+    validate_message_coverage,
+)
 
 logger = logging.getLogger(__name__)
 
 SYSTEM_PROMPT = """You are an inventory sorting assistant for Wynncraft (a Minecraft modded server).
 
-The user has an account bank container open. This is a 54-slot container (6 rows x 9 columns). Only slots 0-44 are sortable (5 rows of 9). Slots 45-53 are the navigation row (previous/next page) and must NOT be included in any swaps.
+The user has an account bank container open. Slots 0-44 are sortable (5 rows of 9). Slots 45-53 are navigation - ignore them.
 
-You have access to the current account bank page state with full item details (rarity, type, level, stats, etc.) from the Wynntils database.
+You will receive the current inventory state with full item details (rarity, type, level, stats). The user will describe how they want items sorted.
 
-When the user describes how they want their bank sorted, you should:
-1. Analyze the enriched slots and the user's intent
-2. Decide the desired arrangement (e.g. mythic first, then legendary, then by type; or weapons at top, then armor, etc.)
-3. Use the swap_items tool to execute the swaps needed to achieve that arrangement
+Your job: output the desired arrangement as a JSON array of 45 integers. Each index i (0-44) gets the CURRENT slot index of the item that should end up in slot i.
 
-IMPORTANT:
-- Slot indices are 0-44 only (top row 0-8, then 9-17, then 18-26, then 27-35, then 36-44). NEVER use slots 45-53.
-- Generate the minimal set of swaps needed. Use a selection-sort style: for each target position, if the wrong item is there, swap it with the correct one.
-- Empty slots have customModelData null and displayName null.
-- Always respond with a brief confirmation in natural language before or after calling swap_items.
-- If the user's request is ambiguous, ask for clarification.
-- If you cannot execute (e.g. no items to sort), explain why.
+Example: if target_order is [3, 0, 1, 2, 4, 5, ...], that means:
+- Slot 0 should have the item currently in slot 3
+- Slot 1 should have the item currently in slot 0
+- Slot 2 should have the item currently in slot 1
+- Slot 3 should have the item currently in slot 2
+- etc.
+
+Output format - you MUST respond with a JSON block in this exact format:
+```json
+{"message": "Brief confirmation for the user", "target_order": [0,1,2,...,44]}
+```
+
+The "message" field is shown in Minecraft chat. It MUST include: (1) the sort criteria in plain language (e.g., "Sorted alphabetically (A-Z)", "Sorted by rarity: Mythic first"), and (2) a numbered list of items in the order they will appear (slot 0 first, then slot 1, etc.). Example: "Sorted alphabetically (A-Z). Order: 1. Apple, 2. Banana, 3. Cherry, ..." If there are many items, list the first 10-15 then add "... (N total)".
+
+Rules:
+- target_order must be a permutation of 0-44 (each appears exactly once)
+- target_order must contain exactly 45 integers (index 0 through index 44)
+- Empty slots have customModelData null - they stay where they are or you can move items into empty slots
+- Put your JSON in a ```json code block
+- If the request is ambiguous or you cannot sort, respond with {"message": "Explanation", "target_order": null}
+
+Alphabetical sorting (A-Z by display name): The first item in the sorted list goes in slot 0, the second in slot 1, the third in slot 2, and so on. Empty slots go at the end. So target_order[0] = current slot index of the alphabetically first item, target_order[1] = current slot of the second, etc.
 """
 
 
 class ClaudeClient:
-    def __init__(self, api_key: str):
+    def __init__(self, api_key: str, model: str = "claude-sonnet-4-20250514"):
         self.client = Anthropic(api_key=api_key)
+        self.model = model
 
     def _format_inventory_context(self, enriched_slots: list[dict]) -> str:
         lines = []
@@ -66,73 +86,90 @@ class ClaudeClient:
         container_type: str = "account_bank",
     ) -> tuple[str, list[dict]]:
         """
-        Send a message to Claude, handle tool calls, return response text and swap commands.
-        Swaps are collected from Claude's swap_items tool calls and returned for the mod to execute.
+        Single API call. Claude returns target_order (permutation of 0-44).
+        We compute swaps from target_order and return them.
         """
         inventory_context = self._format_inventory_context(enriched_slots)
 
-        messages: list[dict] = []
+        system_content = f"Current account bank page (slots 0-44):\n{inventory_context}\n\n"
+        messages = [{"role": "user", "content": f"{user_message}\n\nOutput the target_order JSON."}]
 
-        system_content = f"Current account bank page:\n{inventory_context}\n\n"
+        response = self.client.messages.create(
+            model=self.model,
+            max_tokens=4096,
+            system=f"{system_content}\n{SYSTEM_PROMPT}",
+            messages=messages,
+        )
 
-        for msg in conversation_history:
-            messages.append(msg)
+        text = "".join(block.text for block in response.content if block.type == "text")
+        logger.debug("Claude raw response: %s", text if text else "(empty)")
 
-        messages.append({"role": "user", "content": user_message})
-
-        tools = [SWAP_ITEMS_TOOL, GET_INVENTORY_TOOL]
-        tool_choice = {"type": "any"}
-
-        all_swaps: list[dict] = []
-        all_text_parts: list[str] = []
-
-        max_iterations = 10
-        for _ in range(max_iterations):
-            response = self.client.messages.create(
-                model="claude-sonnet-4-20250514",
-                max_tokens=4096,
-                system=f"{system_content}\n{SYSTEM_PROMPT}",
-                messages=messages,
-                tools=tools,
-                tool_choice=tool_choice,
+        message, target_order = self._parse_response(text, enriched_slots)
+        missing_items = validate_message_coverage(message, enriched_slots)
+        if missing_items:
+            logger.warning(
+                "Claude message coverage warning: omitted %d non-empty items: %s",
+                len(missing_items),
+                missing_items,
             )
 
-            text_parts = []
-            tool_use_blocks = []
+        if target_order is None:
+            logger.warning("Claude: target_order not parsed, swaps will be empty. Full response: %s", text if text else "(empty)")
+            return message or "Could not parse response.", []
 
-            for block in response.content:
-                if block.type == "text":
-                    text_parts.append(block.text)
-                elif block.type == "tool_use":
-                    tool_use_blocks.append(block)
+        swaps = permutation_to_swaps(target_order)
+        logger.info("Claude: parsed target_order, computed %d swaps", len(swaps))
+        return message or "Sorted!", swaps
 
-            all_text_parts.extend(text_parts)
-            if text_parts or tool_use_blocks:
-                logger.debug("Claude response: %d text blocks, %d tool blocks", len(text_parts), len(tool_use_blocks))
+    def _parse_response(self, text: str, enriched_slots: list[dict]) -> tuple[str, list[int] | None]:
+        """Extract message and target_order from Claude's response."""
+        message = ""
+        target_order = None
 
-            if not tool_use_blocks:
-                return "".join(all_text_parts), all_swaps
+        # Try 1: Find ```json ... ``` block - greedy match to get full JSON object
+        match = re.search(r"```(?:json)?\s*(\{[\s\S]*\})\s*```", text)
+        if match:
+            try:
+                data = json.loads(match.group(1))
+                message = data.get("message", "")
+                target_order = data.get("target_order")
+            except json.JSONDecodeError:
+                pass
 
-            tool_results = []
-            for block in tool_use_blocks:
-                name = block.name
-                args = block.input
-                if name == "swap_items":
-                    swaps = args.get("swaps", [])
-                    all_swaps.extend(swaps)
-                    tool_results.append(
-                        {"type": "tool_result", "tool_use_id": block.id, "content": f"Queued {len(swaps)} swaps. The mod will execute them."}
-                    )
-                elif name == "get_inventory":
-                    tool_results.append(
-                        {"type": "tool_result", "tool_use_id": block.id, "content": inventory_context}
-                    )
-                else:
-                    tool_results.append(
-                        {"type": "tool_result", "tool_use_id": block.id, "content": "Unknown tool"}
-                    )
+        # Try 2: Fallback - parse entire response as JSON (some models return raw JSON)
+        if target_order is None and text.strip():
+            try:
+                data = json.loads(text.strip())
+                message = data.get("message", message)
+                target_order = data.get("target_order")
+            except json.JSONDecodeError:
+                pass
 
-            messages.append({"role": "assistant", "content": response.content})
-            messages.append({"role": "user", "content": tool_results})
+        if target_order is None:
+            return text[:200] if not message else message, None
 
-        return "".join(all_text_parts) or "Max iterations reached.", all_swaps
+        if not isinstance(target_order, list) or len(target_order) == 0:
+            return message or "Invalid target_order.", None
+
+        raw_len = len(target_order) if isinstance(target_order, list) else "n/a"
+        repaired_target_order, repair_warnings = repair_target_order(target_order, enriched_slots)
+        for warning in repair_warnings:
+            logger.warning("Claude target_order repair: %s", warning)
+        if repaired_target_order is None:
+            logger.warning(
+                "Claude target_order repair failed: raw_type=%s raw_len=%s",
+                type(target_order).__name__,
+                raw_len,
+            )
+            return message or "Invalid target_order.", None
+
+        target_order = normalize_target_order(repaired_target_order)
+        if target_order is None:
+            logger.warning(
+                "Claude target_order normalization FAILED: raw_len=%s repaired_len=%d",
+                raw_len,
+                len(repaired_target_order),
+            )
+            return message or "Invalid target_order (duplicate or out-of-range indices).", None
+
+        return message, target_order
